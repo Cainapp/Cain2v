@@ -20,6 +20,8 @@ const MODEL_FALLBACK = [
 
 // ---------- Banco de dados ----------
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+// Sem isto, uma queda de conexão ociosa com o banco derruba o servidor inteiro.
+pool.on('error', err => console.error('Conexão com o banco caiu:', err.message));
 
 async function initDB() {
   await pool.query(`
@@ -66,28 +68,39 @@ async function initDB() {
   await pool.query(`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS user_id TEXT;`);
   await pool.query(`ALTER TABLE plugins ADD COLUMN IF NOT EXISTS api_key TEXT;`);
   await pool.query(`ALTER TABLE plugins ADD COLUMN IF NOT EXISTS catalog_id TEXT;`);
+  // Plugins antigos não tinham dono. Só dá para saber de quem são se existir uma única conta;
+  // com mais de uma, ficam sem dono e ninguém os vê (a chave pode ser de outra pessoa).
+  await pool.query(`ALTER TABLE plugins ADD COLUMN IF NOT EXISTS user_id TEXT;`);
+  await pool.query(`
+    UPDATE plugins SET user_id = (SELECT id FROM users)
+    WHERE user_id IS NULL AND (SELECT count(*) FROM users) = 1;
+  `);
   // Remove duplicatas que já existem (mantém a mais antiga), por catalog_id OU por nome+endereço
   // (cobre tanto o catálogo quanto o formulário manual de adicionar integração).
   await pool.query(`
     DELETE FROM plugins a USING plugins b
     WHERE a.catalog_id IS NOT NULL
       AND a.catalog_id = b.catalog_id
+      AND a.user_id IS NOT DISTINCT FROM b.user_id
       AND a.id::bigint > b.id::bigint;
   `);
   await pool.query(`
     DELETE FROM plugins a USING plugins b
     WHERE a.name = b.name
       AND a.endpoint = b.endpoint
+      AND a.user_id IS NOT DISTINCT FROM b.user_id
       AND a.id::bigint > b.id::bigint;
   `);
-  // Trava em nível de banco: nunca mais duplica, nem por catálogo nem por nome+endereço.
+  // Trava em nível de banco: a mesma conta nunca duplica, nem por catálogo nem por nome+endereço.
+  // Os índices antigos valiam para todas as contas juntas e saem.
+  await pool.query('DROP INDEX IF EXISTS idx_plugins_catalog_unique, idx_plugins_name_endpoint_unique;');
   await pool.query(`
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_plugins_catalog_unique
-    ON plugins (catalog_id) WHERE catalog_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_plugins_user_catalog_unique
+    ON plugins (user_id, catalog_id) WHERE catalog_id IS NOT NULL;
   `);
   await pool.query(`
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_plugins_name_endpoint_unique
-    ON plugins (name, endpoint);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_plugins_user_name_endpoint_unique
+    ON plugins (user_id, name, endpoint);
   `);
   console.log('Banco de dados pronto.');
 }
@@ -98,8 +111,8 @@ function newToken() {
 }
 
 app.post('/api/auth/signup', async (req, res) => {
-  const { email, password } = req.body;
-  if (!email || !password || password.length < 6) {
+  const { email, password } = req.body || {};
+  if (typeof email !== 'string' || !email.trim() || typeof password !== 'string' || password.length < 6) {
     return res.status(400).json({ error: 'E-mail e senha (mín. 6 caracteres) são obrigatórios.' });
   }
   try {
@@ -118,11 +131,14 @@ app.post('/api/auth/signup', async (req, res) => {
 });
 
 app.post('/api/auth/login', async (req, res) => {
-  const { email, password } = req.body;
-  const { rows } = await pool.query('SELECT * FROM users WHERE email = $1', [(email || '').toLowerCase().trim()]);
+  const { email, password } = req.body || {};
+  if (typeof email !== 'string' || typeof password !== 'string') {
+    return res.status(400).json({ error: 'Informe e-mail e senha.' });
+  }
+  const { rows } = await pool.query('SELECT * FROM users WHERE email = $1', [email.toLowerCase().trim()]);
   const user = rows[0];
   if (!user || !user.password_hash) return res.status(401).json({ error: 'E-mail ou senha incorretos.' });
-  const ok = await bcrypt.compare(password || '', user.password_hash);
+  const ok = await bcrypt.compare(password, user.password_hash);
   if (!ok) return res.status(401).json({ error: 'E-mail ou senha incorretos.' });
   res.json({ token: user.token, email: user.email });
 });
@@ -256,6 +272,44 @@ app.post('/api/generate-image', async (req, res) => {
   res.status(502).json({ error: 'Não consegui gerar a imagem agora. Tente de novo em instantes.' });
 });
 
+// ---------- Pôsteres de filmes e séries (TMDB) ----------
+async function findMovie(title) {
+  const key = process.env.TMDB_API_KEY;
+  const url = new URL('https://api.themoviedb.org/3/search/multi');
+  // O modelo costuma escrever "Título (2010)"; o TMDB só encontra o título sem o ano.
+  const [, name, year] = title.match(/^(.*?)\s*(?:\((\d{4})\))?$/);
+  url.search = new URLSearchParams({ query: name || title, language: 'pt-BR' });
+  // O TMDB tem dois tipos de chave: o token longo (eyJ...) vai no cabeçalho, a curta vai no endereço.
+  const headers = {};
+  if (key.startsWith('eyJ')) headers.Authorization = `Bearer ${key}`;
+  else url.searchParams.set('api_key', key);
+  const r = await fetch(url, { headers, signal: AbortSignal.timeout(10000) });
+  if (!r.ok) throw new Error(`TMDB respondeu ${r.status}`);
+  const found = (await r.json()).results.filter(m => m.media_type === 'movie' || m.media_type === 'tv');
+  const yearOf = m => (m.release_date || m.first_air_date || '').slice(0, 4);
+  const movie = found.find(m => yearOf(m) === year) || found[0];
+  if (!movie) return { title, found: false };
+  return {
+    title: movie.title || movie.name,
+    found: true,
+    posterUrl: movie.poster_path ? `https://image.tmdb.org/t/p/w342${movie.poster_path}` : null,
+    year: yearOf(movie),
+    rating: movie.vote_average ? movie.vote_average.toFixed(1) : null,
+  };
+}
+
+app.post('/api/movies', async (req, res) => {
+  const { titles } = req.body || {};
+  if (!Array.isArray(titles)) return res.status(400).json({ error: 'Faltou a lista de títulos.' });
+  if (!process.env.TMDB_API_KEY) return res.status(503).json({ error: 'TMDB_API_KEY não configurada no servidor.' });
+  const clean = titles.filter(t => typeof t === 'string' && t.trim()).slice(0, 20).map(t => t.trim());
+  const results = await Promise.all(clean.map(t => findMovie(t).catch(err => {
+    console.warn('[filmes]', err.message);
+    return { title: t, found: false };
+  })));
+  res.json({ results });
+});
+
 // ---------- Agentes ----------
 app.get('/api/agents', async (req, res) => {
   const { rows } = await pool.query('SELECT * FROM agents ORDER BY name');
@@ -318,38 +372,44 @@ app.all('/api/study', (req, res) => {
   studyTopics().catch(err => console.error('[cérebro] Erro geral:', err.message));
 });
 
-// ---------- Plugins ----------
+// ---------- Plugins (cada usuário só vê os seus) ----------
+// A chave (api_key) nunca volta para o navegador.
+const PLUGIN_FIELDS = 'id, name, endpoint, catalog_id';
 app.get('/api/plugins', async (req, res) => {
-  const { rows } = await pool.query('SELECT * FROM plugins ORDER BY name');
+  const { rows } = await pool.query(`SELECT ${PLUGIN_FIELDS} FROM plugins WHERE user_id = $1 ORDER BY name`, [req.userId]);
   res.json(rows);
 });
 app.post('/api/plugins', async (req, res) => {
   const id = Date.now().toString();
-  const { name, endpoint, apiKey, catalogId } = req.body;
+  const { name, endpoint, apiKey, catalogId } = req.body || {};
   if (!name || !endpoint) return res.status(400).json({ error: 'Nome e endereço são obrigatórios.' });
   // Já existe (pelo catálogo ou por nome+endereço)? Devolve o que já tem, não duplica.
   const existing = await pool.query(
-    'SELECT * FROM plugins WHERE (catalog_id IS NOT NULL AND catalog_id = $1) OR (name = $2 AND endpoint = $3)',
-    [catalogId || null, name, endpoint]
+    `SELECT ${PLUGIN_FIELDS} FROM plugins
+     WHERE user_id = $4 AND ((catalog_id IS NOT NULL AND catalog_id = $1) OR (name = $2 AND endpoint = $3))`,
+    [catalogId || null, name, endpoint, req.userId]
   );
   if (existing.rows.length) return res.json(existing.rows[0]);
   const { rows } = await pool.query(
-    `INSERT INTO plugins (id, name, endpoint, api_key, catalog_id) VALUES ($1, $2, $3, $4, $5)
+    `INSERT INTO plugins (id, name, endpoint, api_key, catalog_id, user_id) VALUES ($1, $2, $3, $4, $5, $6)
      ON CONFLICT DO NOTHING
-     RETURNING *`,
-    [id, name, endpoint, apiKey || null, catalogId || null]
+     RETURNING ${PLUGIN_FIELDS}`,
+    [id, name, endpoint, apiKey || null, catalogId || null, req.userId]
   );
   if (rows.length) return res.json(rows[0]);
   // Corrida rara: outra chamada venceu no mesmo instante.
-  const fallback = await pool.query('SELECT * FROM plugins WHERE name = $1 AND endpoint = $2', [name, endpoint]);
+  const fallback = await pool.query(
+    `SELECT ${PLUGIN_FIELDS} FROM plugins WHERE user_id = $1 AND name = $2 AND endpoint = $3`,
+    [req.userId, name, endpoint]
+  );
   res.json(fallback.rows[0] || { id, ok: true });
 });
 app.delete('/api/plugins', async (req, res) => {
-  await pool.query('DELETE FROM plugins');
+  await pool.query('DELETE FROM plugins WHERE user_id = $1', [req.userId]);
   res.json({ ok: true });
 });
 app.delete('/api/plugins/:id', async (req, res) => {
-  await pool.query('DELETE FROM plugins WHERE id = $1', [req.params.id]);
+  await pool.query('DELETE FROM plugins WHERE id = $1 AND user_id = $2', [req.params.id, req.userId]);
   res.json({ ok: true });
 });
 
@@ -390,6 +450,14 @@ app.put('/api/conversations/:id', async (req, res) => {
 app.delete('/api/conversations/:id', async (req, res) => {
   await pool.query('DELETE FROM conversations WHERE id = $1 AND user_id = $2', [req.params.id, req.userId]);
   res.json({ ok: true });
+});
+
+// Qualquer erro numa rota vira uma resposta de erro, em vez de derrubar o servidor (o Express 5 traz os erros até aqui).
+app.use((err, req, res, next) => {
+  console.error(`${req.method} ${req.path}:`, err.message);
+  if (res.headersSent) return next(err);
+  const status = err.status || 500;
+  res.status(status).json({ error: status < 500 ? 'Pedido inválido.' : 'Erro no servidor. Tente de novo em instantes.' });
 });
 
 initDB()
