@@ -68,13 +68,15 @@ async function initDB() {
   await pool.query(`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS user_id TEXT;`);
   await pool.query(`ALTER TABLE plugins ADD COLUMN IF NOT EXISTS api_key TEXT;`);
   await pool.query(`ALTER TABLE plugins ADD COLUMN IF NOT EXISTS catalog_id TEXT;`);
-  // Plugins antigos não tinham dono. Só dá para saber de quem são se existir uma única conta;
-  // com mais de uma, ficam sem dono e ninguém os vê (a chave pode ser de outra pessoa).
-  await pool.query(`ALTER TABLE plugins ADD COLUMN IF NOT EXISTS user_id TEXT;`);
-  await pool.query(`
-    UPDATE plugins SET user_id = (SELECT id FROM users)
-    WHERE user_id IS NULL AND (SELECT count(*) FROM users) = 1;
-  `);
+  // Registros antigos não tinham dono. Só dá para saber de quem são se existir uma única conta;
+  // com mais de uma, ficam sem dono e ninguém os vê (podem ser de outra pessoa).
+  for (const table of ['plugins', 'agents', 'brain_topics', 'brain_knowledge']) {
+    await pool.query(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS user_id TEXT;`);
+    await pool.query(`
+      UPDATE ${table} SET user_id = (SELECT id FROM users)
+      WHERE user_id IS NULL AND (SELECT count(*) FROM users) = 1;
+    `);
+  }
   // Remove duplicatas que já existem (mantém a mais antiga), por catalog_id OU por nome+endereço
   // (cobre tanto o catálogo quanto o formulário manual de adicionar integração).
   await pool.query(`
@@ -114,6 +116,10 @@ app.post('/api/auth/signup', async (req, res) => {
   const { email, password } = req.body || {};
   if (typeof email !== 'string' || !email.trim() || typeof password !== 'string' || password.length < 6) {
     return res.status(400).json({ error: 'E-mail e senha (mín. 6 caracteres) são obrigatórios.' });
+  }
+  // O Cain é de uso pessoal: depois da primeira conta, o cadastro fecha. ALLOW_SIGNUP=1 reabre.
+  if (process.env.ALLOW_SIGNUP !== '1' && (await pool.query('SELECT 1 FROM users LIMIT 1')).rows.length) {
+    return res.status(403).json({ error: 'O cadastro está fechado.' });
   }
   try {
     const hash = await bcrypt.hash(password, 10);
@@ -312,32 +318,32 @@ app.post('/api/movies', async (req, res) => {
 
 // ---------- Agentes ----------
 app.get('/api/agents', async (req, res) => {
-  const { rows } = await pool.query('SELECT * FROM agents ORDER BY name');
+  const { rows } = await pool.query('SELECT id, name, prompt FROM agents WHERE user_id = $1 ORDER BY name', [req.userId]);
   res.json(rows);
 });
 app.post('/api/agents', async (req, res) => {
   const id = Date.now().toString();
   const { name, prompt } = req.body;
-  await pool.query('INSERT INTO agents (id, name, prompt) VALUES ($1, $2, $3)', [id, name, prompt]);
+  await pool.query('INSERT INTO agents (id, name, prompt, user_id) VALUES ($1, $2, $3, $4)', [id, name, prompt, req.userId]);
   res.json({ id, name, prompt });
 });
 app.delete('/api/agents/:id', async (req, res) => {
-  await pool.query('DELETE FROM agents WHERE id = $1', [req.params.id]);
+  await pool.query('DELETE FROM agents WHERE id = $1 AND user_id = $2', [req.params.id, req.userId]);
   res.json({ ok: true });
 });
 
 // ---------- Cérebro ----------
 app.get('/api/brain/topics', async (req, res) => {
-  const { rows } = await pool.query('SELECT * FROM brain_topics ORDER BY topic');
+  const { rows } = await pool.query('SELECT * FROM brain_topics WHERE user_id = $1 ORDER BY topic', [req.userId]);
   res.json(rows.map(r => ({ id: r.id, topic: r.topic, lastStudied: r.last_studied })));
 });
 app.post('/api/brain/topics', async (req, res) => {
   const id = Date.now().toString();
-  await pool.query('INSERT INTO brain_topics (id, topic) VALUES ($1, $2)', [id, req.body.topic]);
+  await pool.query('INSERT INTO brain_topics (id, topic, user_id) VALUES ($1, $2, $3)', [id, req.body.topic, req.userId]);
   res.json({ ok: true });
 });
 app.get('/api/brain/knowledge', async (req, res) => {
-  const { rows } = await pool.query('SELECT * FROM brain_knowledge ORDER BY created_at');
+  const { rows } = await pool.query('SELECT * FROM brain_knowledge WHERE user_id = $1 ORDER BY created_at', [req.userId]);
   res.json(rows.map(r => ({ topic: r.topic, summary: r.summary, date: r.created_at })));
 });
 
@@ -349,7 +355,7 @@ async function studyTopics() {
       const summary = await callModel(MODEL_FALLBACK[0], [
         { role: 'user', content: `Me dê um resumo atualizado e didático sobre: ${t.topic}` },
       ]);
-      await pool.query('INSERT INTO brain_knowledge (topic, summary) VALUES ($1, $2)', [t.topic, summary]);
+      await pool.query('INSERT INTO brain_knowledge (topic, summary, user_id) VALUES ($1, $2, $3)', [t.topic, summary, t.user_id]);
       await pool.query('UPDATE brain_topics SET last_studied = now() WHERE id = $1', [t.id]);
       console.log(`[cérebro] OK: ${t.topic}`);
     } catch (err) {

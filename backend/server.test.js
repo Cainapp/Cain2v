@@ -17,11 +17,11 @@ async function call(method, path, { token, body, raw } = {}) {
   return { status: r.status, data: await r.json() };
 }
 
-function start() {
+function start(extra) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['server.js'], {
       cwd: __dirname,
-      env: { ...process.env, DATABASE_URL: DB, PORT, TMDB_API_KEY: '' },
+      env: { ...process.env, DATABASE_URL: DB, PORT, TMDB_API_KEY: '', ALLOW_SIGNUP: '', ...extra },
     });
     child.stdout.on('data', d => String(d).includes('rodando') && resolve(child));
     child.on('exit', code => reject(new Error(`servidor saiu com código ${code}`)));
@@ -42,6 +42,12 @@ test('servidor', { skip: !DB && 'defina TEST_DATABASE_URL' }, async t => {
   `);
   let server = await start();
   t.after(async () => { await stop(server); await pool.end(); });
+
+  await t.test('cadastro fica fechado depois da primeira conta; ALLOW_SIGNUP=1 reabre', async () => {
+    assert.equal((await call('POST', '/auth/signup', { body: { email: 'b@x.test', password: 'teste123' } })).status, 403);
+    await stop(server);
+    server = await start({ ALLOW_SIGNUP: '1' });
+  });
 
   await t.test('plugin antigo fica com a única conta, sem expor a chave', async () => {
     const { data } = await call('GET', '/plugins', { token: 'token-antigo' });
@@ -68,6 +74,17 @@ test('servidor', { skip: !DB && 'defina TEST_DATABASE_URL' }, async t => {
     server = await start();
     assert.equal((await call('GET', '/plugins', { token })).data.length, 1);
     assert.equal((await call('GET', '/plugins', { token: 'token-antigo' })).data.length, 1);
+  });
+
+  await t.test('agentes e temas do Cérebro são de cada conta', async () => {
+    const { token } = (await call('POST', '/auth/login', { body: { email: 'b@x.test', password: 'teste123' } })).data;
+    const agent = (await call('POST', '/agents', { token, body: { name: 'A', prompt: 'P' } })).data;
+    await call('POST', '/brain/topics', { token, body: { topic: 'Filtros' } });
+    assert.deepEqual((await call('GET', '/agents', { token: 'token-antigo' })).data, []);
+    assert.deepEqual((await call('GET', '/brain/topics', { token: 'token-antigo' })).data, []);
+    await call('DELETE', '/agents/' + agent.id, { token: 'token-antigo' });
+    assert.equal((await call('GET', '/agents', { token })).data.length, 1);
+    assert.equal((await call('GET', '/brain/topics', { token })).data.length, 1);
   });
 
   await t.test('pedido malformado recebe erro e o servidor continua de pé', async () => {
