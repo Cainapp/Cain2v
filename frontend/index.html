@@ -329,7 +329,8 @@ main{flex:1;min-height:0}
 </div>
 
 <script>
-const API_URL = 'https://cain-api.onrender.com';
+// Na Vercel o site e a API ficam no mesmo endereço.
+const API_URL = location.hostname.endsWith('onrender.com') ? 'https://cain-api.onrender.com' : '';
 const $ = id => document.getElementById(id);
 const SPARK = '<svg viewBox="0 0 24 24"><path d="M12 2L17 12L12 22L7 12Z"/></svg>';
 
@@ -631,14 +632,16 @@ async function saveConversation() {
   try {
     if (!currentConvId) {
       const firstText = history.find(m => m.type !== 'image');
-      const title = firstText ? firstText.content.slice(0, 48) : (history[0] ? 'Imagem: ' + history[0].prompt.slice(0, 40) : 'Nova conversa');
-      const conv = await post('/api/conversations', { title, messages: history });
+      // Com foto anexada o conteúdo é uma lista; o título usa só o texto dela.
+      const firstWords = firstText && (Array.isArray(firstText.content) ? firstText.content[0].text : firstText.content);
+      const title = firstText ? firstWords.slice(0, 48) : (history[0] ? 'Imagem: ' + history[0].prompt.slice(0, 40) : 'Nova conversa');
+      const conv = await post('/api/conversations', { title, messages: fitMessages(history) });
       currentConvId = conv.id;
     } else {
       await api('/api/conversations/' + currentConvId, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messages: history }),
+        body: JSON.stringify({ messages: fitMessages(history) }),
       });
     }
   } catch (e) { /* silencioso: não trava o chat se falhar ao salvar */ }
@@ -745,6 +748,37 @@ function readAsDataURL(file) {
     r.readAsDataURL(file);
   });
 }
+// A Vercel recusa pedidos e respostas acima de 4,5 MB: fotos são reduzidas antes de enviar...
+async function shrinkImage(file) {
+  const original = await readAsDataURL(file);
+  if (original.length < 600000) return original;
+  const img = await new Promise((resolve, reject) => {
+    const i = new Image();
+    i.onload = () => resolve(i);
+    i.onerror = reject;
+    i.src = original;
+  });
+  const scale = Math.min(1, 1600 / Math.max(img.width, img.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(img.width * scale);
+  canvas.height = Math.round(img.height * scale);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff'; // PNG transparente não vira preto
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', 0.8);
+}
+// ...e, em conversas com muitas imagens, as mais antigas viram um aviso em texto.
+function fitMessages(messages) {
+  const out = messages.slice();
+  const size = () => new Blob([JSON.stringify(out)]).size;
+  for (let i = 0; i < out.length - 1 && size() > 4000000; i++) {
+    if (JSON.stringify(out[i]).includes('data:image')) {
+      out[i] = { role: out[i].role, content: '[imagem antiga removida para a conversa caber]' };
+    }
+  }
+  return out;
+}
 function readAsText(file) {
   return new Promise((resolve, reject) => {
     const r = new FileReader();
@@ -784,7 +818,7 @@ async function processAttachedFile(file) {
   try {
     let attachment;
     if (file.type.startsWith('image/')) {
-      const dataUrl = await readAsDataURL(file);
+      const dataUrl = await shrinkImage(file);
       attachment = { name: file.name, kind: 'image', content: dataUrl };
     } else if (/\.pdf$/i.test(file.name)) {
       const text = await extractPdfText(file);
@@ -856,10 +890,10 @@ async function sendMessage() {
     try {
       let data;
       try {
-        data = await post('/api/chat', { messages: messagesForModel });
+        data = await post('/api/chat', { messages: fitMessages(messagesForModel) });
       } catch (firstErr) {
         // Falha de rede/servidor: tenta mais uma vez antes de desistir.
-        data = await post('/api/chat', { messages: messagesForModel });
+        data = await post('/api/chat', { messages: fitMessages(messagesForModel) });
       }
       typing.remove();
       if (data.reply) {
@@ -933,7 +967,7 @@ async function sendMessage() {
   const avisoFilmes = 'Quando recomendar ou listar filmes, séries ou animações, NUNCA invente ou descreva um pôster em texto. Em vez disso, ao final da resposta, inclua um bloco separado assim: ```filmes\nTítulo do Filme 1\nTítulo do Filme 2\n```, um título por linha, só o nome (pode incluir o ano entre parênteses se ajudar a achar o certo), sem comentários dentro do bloco. Um sistema separado vai buscar o pôster real de cada um automaticamente.';
   const finalAgentPrompt = [agentPrompt, avisoImagem, avisoFilmes].filter(Boolean).join('\n\n');
   try {
-    const data = await post('/api/chat', { messages: messagesForModel, agentSystemPrompt: finalAgentPrompt });
+    const data = await post('/api/chat', { messages: fitMessages(messagesForModel), agentSystemPrompt: finalAgentPrompt });
     typing.remove();
     if (data.reply) {
       addBot(data.reply);

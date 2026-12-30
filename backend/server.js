@@ -4,6 +4,7 @@ const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
+const { waitUntil } = require('@vercel/functions');
 const { Pool } = require('pg');
 
 const app = express();
@@ -108,6 +109,12 @@ async function initDB() {
 }
 
 // ---------- Login por usuário ----------
+// Na Vercel o servidor não "liga": o banco é preparado no primeiro pedido, uma vez por instância.
+// Se falhar, o próximo pedido tenta de novo.
+let dbReady;
+const ensureDB = () => (dbReady ||= initDB().catch(err => { dbReady = null; throw err; }));
+app.use('/api', async (req, res, next) => { await ensureDB(); next(); });
+
 function newToken() {
   return crypto.randomBytes(32).toString('hex');
 }
@@ -375,7 +382,8 @@ app.all('/api/study', (req, res) => {
   }
   // Responde na hora pro cron não dar timeout; o estudo continua rodando depois, em segundo plano.
   res.json({ ok: true, message: 'Estudo iniciado em segundo plano.' });
-  studyTopics().catch(err => console.error('[cérebro] Erro geral:', err.message));
+  // waitUntil mantém a função da Vercel viva até o estudo acabar.
+  waitUntil(studyTopics().catch(err => console.error('[cérebro] Erro geral:', err.message)));
 });
 
 // ---------- Plugins (cada usuário só vê os seus) ----------
@@ -466,9 +474,14 @@ app.use((err, req, res, next) => {
   res.status(status).json({ error: status < 500 ? 'Pedido inválido.' : 'Erro no servidor. Tente de novo em instantes.' });
 });
 
-initDB()
-  .then(() => app.listen(PORT, () => console.log(`Servidor rodando na porta ${PORT}`)))
-  .catch(err => {
-    console.error('Erro ao conectar no banco:', err.message);
-    process.exit(1);
-  });
+module.exports = app;
+
+// Fora da Vercel (computador, Render, testes) o servidor abre a porta como antes.
+if (require.main === module) {
+  ensureDB()
+    .then(() => app.listen(PORT, () => console.log(`Servidor rodando na porta ${PORT}`)))
+    .catch(err => {
+      console.error('Erro ao conectar no banco:', err.message);
+      process.exit(1);
+    });
+}
